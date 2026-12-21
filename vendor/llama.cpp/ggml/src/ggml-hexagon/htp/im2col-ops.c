@@ -1,10 +1,8 @@
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-function"
-#pragma clang diagnostic ignored "-Wunused-but-set-variable"
-
 #include <HAP_farf.h>
 #include <hexagon_protos.h>
 #include <hexagon_types.h>
+#include <assert.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "hex-common.h"
@@ -303,10 +301,16 @@ static void FNAME(                                                              
                                                                                                  \
     const HVX_Vector * table  = (const HVX_Vector *) scratch;                                    \
     float *            row    = scratch + (size_t) ng * 32;                                      \
-    const uint32_t     region = IC * Wb * sizeof(float);                                         \
+    const uint64_t     region_bytes = (uint64_t) IC * Wb * sizeof(float);                         \
+    assert(region_bytes > 0 && region_bytes <= UINT32_MAX);                                     \
+    if (region_bytes == 0 || region_bytes > UINT32_MAX) return;                                 \
+    const uint32_t     region = (uint32_t) region_bytes;                                          \
                                                                                                  \
     for (uint32_t j = 0; j < nb; j++) {                                                          \
-        const uint32_t shift = j * (uint32_t) s0 * sizeof(float);                                \
+        const uint64_t row_shift = (uint64_t) j * (uint32_t) s0;                                \
+        assert(row_shift <= (region - 1) / sizeof(float));                                       \
+        if (row_shift > (region - 1) / sizeof(float)) return;                                    \
+        const uint32_t shift = (uint32_t) (row_shift * sizeof(float));                          \
         const size_t   base  = (size_t) ((const uint8_t *) srcb + shift);                        \
         const uint32_t mu    = region - shift - 1;                                               \
         for (uint32_t g = 0; g < ng; g++) {                                                      \
@@ -935,7 +939,7 @@ int op_im2col(struct htp_ops_context * octx) {
     uint32_t nrows    = kparams->total_rows;
     if (octx->ctx->mdev.count > 1) {
         const struct htp_tensor_mdev_range range =
-            htp_tensor_mdev_partition(kparams->total_rows, htp_tensor_mdev_data_aligned(dst) ? kparams->rows_per_chunk : 0,
+            htp_tensor_mdev_partition(kparams->total_rows, 1,
                                       octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_base = range.start;
         nrows    = range.count;
@@ -1039,7 +1043,7 @@ int op_im2col_3d(struct htp_ops_context * octx) {
     uint32_t nrows    = kparams->total_rows;
     if (octx->ctx->mdev.count > 1) {
         const struct htp_tensor_mdev_range range =
-            htp_tensor_mdev_partition(kparams->total_rows, htp_tensor_mdev_data_aligned(dst) ? kparams->rows_per_chunk : 0,
+            htp_tensor_mdev_partition(kparams->total_rows, 1,
                                       octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_base = range.start;
         nrows    = range.count;

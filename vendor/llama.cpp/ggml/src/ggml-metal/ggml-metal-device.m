@@ -78,6 +78,8 @@ void ggml_metal_cv_set_bool(ggml_metal_cv_t cv, bool value, int32_t idx) {
 
 struct ggml_metal_pipeline {
     id<MTLComputePipelineState> obj;
+
+    char name[128]; // pipeline name, reported by the per-op profiler
 };
 
 ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
@@ -85,6 +87,7 @@ ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
 
     *res = (struct ggml_metal_pipeline) {
         /*.obj  =*/ nil,
+        /*.name =*/ {0},
     };
 
     return res;
@@ -816,6 +819,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         res.pipeline = ggml_metal_pipeline_init();
         res.pipeline->obj = obj;
+        snprintf(res.pipeline->name, sizeof(res.pipeline->name), "%s", name);
 
         ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
     }
@@ -864,12 +868,33 @@ void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder) {
     [encoder->obj popDebugGroup];
 }
 
+static bool g_prof_kernels_on = false;
+static char g_prof_kernels[1024];
+
 void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline) {
     if (!pipeline.pipeline) {
         GGML_ABORT("%s: nil Metal pipeline (missing kernel; see compile_pipeline log above)\n", __func__);
     }
 
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+
+    if (g_prof_kernels_on) {
+        const size_t n = strlen(g_prof_kernels);
+        snprintf(g_prof_kernels + n, sizeof(g_prof_kernels) - n, "%s%s", n ? "," : "", pipeline.pipeline->name);
+    }
+}
+
+// per-op profiler: collect the names of the pipelines an op encodes (single-threaded profile mode only)
+void ggml_metal_prof_kernels_enable(bool enable) {
+    g_prof_kernels_on = enable;
+    g_prof_kernels[0] = 0;
+}
+
+const char * ggml_metal_prof_kernels_take(void) {
+    static char out[sizeof(g_prof_kernels)];
+    snprintf(out, sizeof(out), "%s", g_prof_kernels);
+    g_prof_kernels[0] = 0;
+    return out;
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
@@ -1148,6 +1173,14 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 if (getenv("GGML_METAL_TENSOR_DISABLE") != NULL) {
                     dev->props.has_tensor = false;
                 }
+
+#if !GGML_METAL_EMBED_LIBRARY
+                // default.metallib has no tensor kernels, so tensor dispatch would use the wrong tile sizes
+                if (dev->props.has_tensor) {
+                    GGML_LOG_INFO("%s: tensor API disabled - precompiled metal library has no tensor kernels\n", __func__);
+                    dev->props.has_tensor = false;
+                }
+#endif
 
                 // note: disable the tensor API by default for old chips because with the current implementation it is not useful
                 // - M2 Ultra:   ~5% slower
@@ -1510,27 +1543,15 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
     }
 }
 
-static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_tensor) {
-    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
-
-    if (prec == GGML_PREC_F32) {
-        return false;
-    }
-    if (prec == GGML_PREC_BF16) {
-        return has_tensor && op->op == GGML_OP_MUL_MAT && op->src[0]->type != GGML_TYPE_F32;
-    }
-    return true;
-}
-
 static bool ggml_metal_supports_mul_mat_op(
         bool has_simdgroup_reduction,
         const struct ggml_tensor * op,
         bool src0_f16_has_mv,
         bool mm_path) {
     if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_F8_E4M3 ||
         op->src[0]->type == GGML_TYPE_NVFP4 ||
-        op->src[0]->type == GGML_TYPE_TQ1_0) {
+        op->src[0]->type == GGML_TYPE_TQ1_0 ||
+        op->src[0]->type == GGML_TYPE_PQ2_0M) { // KV-cache-only type: no mat-mul kernel on Metal
         return false;
     }
 
@@ -1568,7 +1589,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
 
     switch (op->op) {
         case GGML_OP_SCALE:
-            return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
         case GGML_OP_FILL:
         case GGML_OP_CLAMP:
         case GGML_OP_SQR:
@@ -1693,13 +1713,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:
         case GGML_OP_SOFT_MAX:
+        case GGML_OP_GROUP_NORM:
         case GGML_OP_L2_NORM:
             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
-        case GGML_OP_GROUP_NORM:
-            return has_simdgroup_reduction &&
-                op->src[0]->type == GGML_TYPE_F32 &&
-                op->type == GGML_TYPE_F32 &&
-                ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_COUNT_EQUAL:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_I32 &&
@@ -1712,7 +1728,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
-            return ggml_rope_get_truncate(op);
+            return true;
         case GGML_OP_IM2COL:
             return ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
         case GGML_OP_CONV_2D:
@@ -1743,39 +1759,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
-            if (op->src[5] != NULL) {
-                const struct ggml_tensor * kv_rows = op->src[5];
-
-                if (kv_rows->type != GGML_TYPE_I32 ||
-                    !ggml_is_contiguous(kv_rows) ||
-                    kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1 ||
-                    kv_rows->ne[1] != op->src[0]->ne[3] ||
-                    !op->src[3] || op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1) {
-                    return false;
-                }
-
-                // the non-vec kernels attend over a contiguous F16 copy of the referenced rows:
-                // - F16 K/V is gathered directly
-                // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
-                // - other types keep attending to the whole cache (dense mask)
-                switch (op->src[1]->type) {
-                    case GGML_TYPE_F16:
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q8_0:
-                        break;
-                    default:
-                        return false;
-                }
-
-                // the row gather copies F16 values in groups of 4
-                if (op->src[2]->ne[0] % 4 != 0) {
-                    return false;
-                }
-            }
             // for new head sizes, add checks here
             if (op->src[0]->ne[0] != 32 &&
                 op->src[0]->ne[0] != 40 &&
@@ -1885,15 +1868,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
-        case GGML_OP_TOP_K_MASK:
-            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
-                op->src[0]->type == op->type &&
-                op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
-                op->nb[0] == ggml_type_size(op->type) &&
-                op->src[1]->type == GGML_TYPE_I32 &&
-                (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
-                (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
-                (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
@@ -1906,9 +1880,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
-            if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
-                return false;
-            }
             // the FWHT kernels read an F16 source directly; every other F16 src1 path
             // still goes through ggml_metal_supports_mul_mat_op
             if (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F16 &&
@@ -1919,9 +1890,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
-            if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
-                return false;
-            }
             return ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, false,
                     ggml_metal_op_mul_mat_id_use_mm(op, has_simdgroup_mm));
@@ -1939,6 +1907,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                            case GGML_TYPE_Q8_0:
                            case GGML_TYPE_Q1_0:
                            case GGML_TYPE_Q2_0:
+                           case GGML_TYPE_PQ2_0:
+                           // no Metal quantize_ptq1_0: a CPY into PTQ1_0 falls back to the CPU
                            case GGML_TYPE_Q4_0:
                            case GGML_TYPE_Q4_1:
                            case GGML_TYPE_Q5_0:
@@ -1967,7 +1937,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                                 return false;
                         }
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_PQ1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_PQ2_0:
+                    case GGML_TYPE_PTQ1_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -1990,7 +1963,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_GET_ROWS:
             return op->src[0]->type != GGML_TYPE_NVFP4 &&
                    op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_F8_E4M3;
+                   op->src[0]->type != GGML_TYPE_PQ2_0M; // no kernel_get_rows_pq2_0m
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {
@@ -2157,11 +2130,19 @@ static void ggml_metal_buffer_rset_free(ggml_metal_buffer_t buf) {
 static void * ggml_metal_host_malloc(size_t n) {
     void * data = NULL;
 
+#if TARGET_OS_OSX
     kern_return_t err = vm_allocate((vm_map_t) mach_task_self(), (void *) &data, n, VM_FLAGS_ANYWHERE);
     if (err != KERN_SUCCESS) {
         GGML_LOG_ERROR("%s: error: vm_allocate failed\n", __func__);
         return NULL;
     }
+#else
+    const int result = posix_memalign((void **) &data, sysconf(_SC_PAGESIZE), n);
+    if (result != 0) {
+        GGML_LOG_ERROR("%s: error: posix_memalign failed\n", __func__);
+        return NULL;
+    }
+#endif
 
     return data;
 }
@@ -2343,7 +2324,11 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     }
 
     if (buf->is_shared && buf->owned) {
+#if TARGET_OS_OSX
         vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)buf->all_data, buf->all_size);
+#else
+        free(buf->all_data);
+#endif
     }
 
     free(buf);

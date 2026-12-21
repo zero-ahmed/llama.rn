@@ -233,7 +233,7 @@ static void llama_tensor_dequantize_impl(
     const size_t nelements, const int nthread
 ) {
     const ggml_type_traits * qtype = ggml_get_type_traits(type);
-    if (ggml_is_quantized(type) || type == GGML_TYPE_F8_E4M3) {
+    if (ggml_is_quantized(type)) {
         if (qtype->to_float == NULL) {
             throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
         }
@@ -247,7 +247,7 @@ static void llama_tensor_dequantize_impl(
             ggml_fp16_to_fp32_row((const ggml_fp16_t *)data, f32_output, nelements);
         } else if (type == GGML_TYPE_BF16) {
             ggml_bf16_to_fp32_row((const ggml_bf16_t *)data, f32_output, nelements);
-        } else if (ggml_is_quantized(type) || type == GGML_TYPE_F8_E4M3) {
+        } else if (ggml_is_quantized(type)) {
             qtype->to_float(data, f32_output, nelements);
         } else {
             GGML_ABORT("fatal error"); // unreachable
@@ -333,13 +333,6 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // these are not too big so keep them as it is
     quantize &= name.find("per_layer_model_proj") == std::string::npos;
 
-    // limite: very small gates and dense connection mixers
-    if (arch == LLM_ARCH_LIMITE) {
-        quantize &= name.find("attn_gate.weight")    == std::string::npos;
-        quantize &= name.find("attn_ve_gate.weight") == std::string::npos;
-        quantize &= name.find("mudd_")               == std::string::npos;
-    }
-
     // do not quantize positional embeddings and token types (BERT)
     quantize &= name != LLM_TN(arch)(LLM_TENSOR_POS_EMBD,    "weight");
     quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
@@ -349,34 +342,9 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("ssm_conv1d") == std::string::npos;
     quantize &= name.find("shortconv.conv.weight") == std::string::npos;
 
-    // do not quantize LFM3-VL's depthwise conv kernels, CONV_2D_DW takes F32 kernels
-    quantize &= name.find("conv2d_spatial.weight") == std::string::npos;
-
-    // do not quantize LFM3-Audio's encoder convs, depthwise convs and the codec FSQ
-    quantize &= name.rfind("a.conv1d.", 0) != 0;
-    quantize &= name.find("conv_dw") == std::string::npos;
-    quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
-
     // do not quantize MiniMax's indexer projection weights, they are tiny
     quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
     quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
-
-    // metis16: small control tensors that steer every layer; the stream and hc_ tables (ne[0] = 4) would fall back to F16
-    if (arch == LLM_ARCH_METIS16) {
-        quantize &= name.rfind("depth_mem_", 0) == std::string::npos;
-        quantize &= name.rfind("cont_", 0)      == std::string::npos;
-        quantize &= name.find("stream_embd")    == std::string::npos;
-        quantize &= name.find("attn_pass_lora") == std::string::npos;
-        quantize &= name.find("ffn_exp_embd")   == std::string::npos;
-        quantize &= name.find("hc_")            == std::string::npos;
-    }
-
-    // kimi-k31: the indexer picks the top-k cells, so keep its projections accurate
-    if (arch == LLM_ARCH_KIMI_K31) {
-        quantize &= name.find("indexer.attn_q_b") == std::string::npos;
-        quantize &= name.find("indexer.attn_k")   == std::string::npos;
-        quantize &= name.find("indexer.proj")     == std::string::npos;
-    }
 
     // glm5-next
     if (arch == LLM_ARCH_GLM5_NEXT) {
@@ -394,12 +362,6 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("attn_kv_a_mqa.weight")    == std::string::npos;
         quantize &= name.find("attn_k_b.weight")         == std::string::npos;
         quantize &= name.find("attn_v_b.weight")         == std::string::npos;
-    }
-
-    // xing4_0: do not quantize the MHC hyper-connection gate matrices
-    // (the 1D hc_*_base / hc_*_scale tensors are already excluded by the n_dims < 2 rule)
-    if (arch == LLM_ARCH_XING4_0) {
-        quantize &= name.find("hc_") == std::string::npos;
     }
 
     // the decision head of vllm-decision2 is small and computed in F32
@@ -469,7 +431,10 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_S:   // types on the right: block size 32
             case GGML_TYPE_IQ4_XS:  return_type = GGML_TYPE_IQ4_NL; break;
+            case GGML_TYPE_Q1_0:    return_type = GGML_TYPE_PQ1_0;  break;
             case GGML_TYPE_Q2_0:
+            case GGML_TYPE_PTQ1_0:
+            case GGML_TYPE_PQ2_0:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_TQ1_0:
@@ -605,7 +570,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
                 new_type = GGML_TYPE_IQ3_S;
             }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0 || ftype == LLAMA_FTYPE_MOSTLY_PQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_PTQ1_0) {
                 new_type = GGML_TYPE_Q4_K;
             }
         }
@@ -959,6 +924,9 @@ ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
         case LLAMA_FTYPE_MOSTLY_Q1_0: return GGML_TYPE_Q1_0;
         case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
+        case LLAMA_FTYPE_MOSTLY_PQ2_0: return GGML_TYPE_PQ2_0;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_0: return GGML_TYPE_PTQ1_0;
+        case LLAMA_FTYPE_MOSTLY_PQ1_0:  return GGML_TYPE_PQ1_0;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
 
@@ -1193,6 +1161,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]);
         } else {
             metadata[i].target_type = tensor->type;
+        }
+
+        // PQ2_0 and PTQ1_0 weights are only valid in the Hadamard-rotated basis
+        if ((metadata[i].target_type == GGML_TYPE_PQ2_0 || metadata[i].target_type == GGML_TYPE_PTQ1_0) && model->hdmd.weight_blocks.empty()) {
+            throw std::runtime_error(format("%s requires an input model with prism.hadamard.* metadata (tensor %s)",
+                    ggml_type_name(metadata[i].target_type), metadata[i].name.c_str()));
         }
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);

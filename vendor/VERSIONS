@@ -4,9 +4,9 @@
 # The script resolves *_REF to *_COMMIT and rewrites those lines itself.
 # See vendor/README.md.
 
-LLAMA_CPP_REPO=https://github.com/ggml-org/llama.cpp
-LLAMA_CPP_REF=b12292
-LLAMA_CPP_COMMIT=af6b5243d6871923dfecbe06814bd566d9dc383b
+LLAMA_CPP_REPO=https://github.com/PrismML-Eng/llama.cpp
+LLAMA_CPP_REF=prism-b12387-38ae4ab
+LLAMA_CPP_COMMIT=38ae4abd37dece6f67bb98e1a7fca0bf1778461d
 
 CODEC_CPP_REPO=https://github.com/mybigday/codec.cpp
 CODEC_CPP_REF=69887762ed3bb9ffcecaff332c8b78809aff61e0

@@ -539,11 +539,15 @@ template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(const
 template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
 #endif
 
-template<int N, typename src_t>
+// SWIGLU: the transform input is the SwiGLU of src (gate) and up, computed on load with the
+// same formula as kernel_swiglu, so the GLU output never round-trips through memory.
+template<int N, typename src_t, bool SWIGLU = false>
 kernel void kernel_fwht(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
         device float * dst,
+        device const float * signs,
+        device const src_t * up,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -560,14 +564,26 @@ kernel void kernel_fwht(
         return;
     }
 
+    // the Hadamard sign flip that precedes the transform in the graph is applied
+    // on load when fused in: exact, since the factors are +-1
+    signs += (args.n_blk > 0 ? (r % args.n_blk) * N : 0);
+
     src += r * N;
     dst += r * N;
+    if (SWIGLU) {
+        up += r * N;
+    }
 
     const int lane = tiisg;
 
     float reg[NE];
     for (int i = 0; i < NE; i++) {
-        reg[i] = float(src[i*NW + lane])*scale;
+        const float s = args.n_blk > 0 ? signs[i*NW + lane] : 1.0f;
+        float x = float(src[i*NW + lane]);
+        if (SWIGLU) {
+            x = (x / (1.0f + exp(-x)))*float(up[i*NW + lane]);
+        }
+        reg[i] = x*s*scale;
     }
     for (int i = 1; i < NW; i *= 2) {
         for (int j = 0; j < NE; j++) {
@@ -594,16 +610,16 @@ kernel void kernel_fwht(
     }
 }
 
-// Wide blocks: one row per threadgroup instead of per simdgroup, so each thread keeps
-// N/NT values rather than N/32. Butterflies below the simdgroup width still shuffle;
-// those up to NT go through threadgroup memory; the rest stay in registers.
-// TODO: try avoiding branch https://github.com/ggml-org/llama.cpp/pull/29094#discussion_r4049563223
-// TODO: try to unroll loops
-template<int N, int NT, typename src_t>
+// Wide blocks: one row per threadgroup instead of per simdgroup, so each thread
+// keeps N/NT values rather than N/32. Butterflies below the simdgroup width still
+// shuffle; those up to NT go through threadgroup memory; the rest stay in registers.
+template<int N, int NT, typename src_t, bool SWIGLU = false>
 kernel void kernel_fwht_tg(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
         device float * dst,
+        device const float * signs,
+        device const src_t * up,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -621,14 +637,24 @@ kernel void kernel_fwht_tg(
         return;
     }
 
+    signs += (args.n_blk > 0 ? (r % args.n_blk) * N : 0);
+
     src += r * N;
     dst += r * N;
+    if (SWIGLU) {
+        up += r * N;
+    }
 
     const int tid = sgitg * NW + tiisg;
 
     float reg[NE];
     for (int i = 0; i < NE; i++) {
-        reg[i] = float(src[i*NT + tid])*scale;
+        const float s = args.n_blk > 0 ? signs[i*NT + tid] : 1.0f;
+        float x = float(src[i*NT + tid]);
+        if (SWIGLU) {
+            x = (x / (1.0f + exp(-x)))*float(up[i*NT + tid]);
+        }
+        reg[i] = x*s*scale;
     }
 
     for (int i = 1; i < NW; i *= 2) {
@@ -672,25 +698,31 @@ kernel void kernel_fwht_tg(
 typedef decltype(kernel_fwht<64, float>) kernel_fwht_f32_t;
 typedef decltype(kernel_fwht<64, half>)  kernel_fwht_f16_t;
 
-template [[host_name("kernel_fwht_f32_64")]]  kernel kernel_fwht_f32_t kernel_fwht<64,  float>;
-template [[host_name("kernel_fwht_f32_128")]] kernel kernel_fwht_f32_t kernel_fwht<128, float>;
-template [[host_name("kernel_fwht_f32_256")]] kernel kernel_fwht_f32_t kernel_fwht<256, float>;
-
-template [[host_name("kernel_fwht_f16_64")]]  kernel kernel_fwht_f16_t kernel_fwht<64,  half>;
-template [[host_name("kernel_fwht_f16_128")]] kernel kernel_fwht_f16_t kernel_fwht<128, half>;
-template [[host_name("kernel_fwht_f16_256")]] kernel kernel_fwht_f16_t kernel_fwht<256, half>;
-
-template [[host_name("kernel_fwht_f32_512")]]  kernel kernel_fwht_f32_t kernel_fwht_tg<512,  GGML_METAL_FWHT_TG_NT, float>;
+template [[host_name("kernel_fwht_f32_64")]]   kernel kernel_fwht_f32_t kernel_fwht<64, float>;
+template [[host_name("kernel_fwht_f32_128")]]  kernel kernel_fwht_f32_t kernel_fwht<128, float>;
+template [[host_name("kernel_fwht_f32_256")]]  kernel kernel_fwht_f32_t kernel_fwht<256, float>;
+template [[host_name("kernel_fwht_f32_512")]]  kernel kernel_fwht_f32_t kernel_fwht_tg<512, GGML_METAL_FWHT_TG_NT, float>;
 template [[host_name("kernel_fwht_f32_1024")]] kernel kernel_fwht_f32_t kernel_fwht_tg<1024, GGML_METAL_FWHT_TG_NT, float>;
 template [[host_name("kernel_fwht_f32_2048")]] kernel kernel_fwht_f32_t kernel_fwht_tg<2048, GGML_METAL_FWHT_TG_NT, float>;
-template [[host_name("kernel_fwht_f32_4096")]] kernel kernel_fwht_f32_t kernel_fwht_tg<4096, GGML_METAL_FWHT_TG_NT, float>;
-template [[host_name("kernel_fwht_f32_8192")]] kernel kernel_fwht_f32_t kernel_fwht_tg<8192, GGML_METAL_FWHT_TG_NT, float>;
-
-template [[host_name("kernel_fwht_f16_512")]]  kernel kernel_fwht_f16_t kernel_fwht_tg<512,  GGML_METAL_FWHT_TG_NT, half>;
+template [[host_name("kernel_fwht_f16_64")]]   kernel kernel_fwht_f16_t kernel_fwht<64, half>;
+template [[host_name("kernel_fwht_f16_128")]]  kernel kernel_fwht_f16_t kernel_fwht<128, half>;
+template [[host_name("kernel_fwht_f16_256")]]  kernel kernel_fwht_f16_t kernel_fwht<256, half>;
+template [[host_name("kernel_fwht_f16_512")]]  kernel kernel_fwht_f16_t kernel_fwht_tg<512, GGML_METAL_FWHT_TG_NT, half>;
 template [[host_name("kernel_fwht_f16_1024")]] kernel kernel_fwht_f16_t kernel_fwht_tg<1024, GGML_METAL_FWHT_TG_NT, half>;
 template [[host_name("kernel_fwht_f16_2048")]] kernel kernel_fwht_f16_t kernel_fwht_tg<2048, GGML_METAL_FWHT_TG_NT, half>;
+template [[host_name("kernel_fwht_f32_4096")]] kernel kernel_fwht_f32_t kernel_fwht_tg<4096, GGML_METAL_FWHT_TG_NT, float>;
+template [[host_name("kernel_fwht_f32_8192")]] kernel kernel_fwht_f32_t kernel_fwht_tg<8192, GGML_METAL_FWHT_TG_NT, float>;
 template [[host_name("kernel_fwht_f16_4096")]] kernel kernel_fwht_f16_t kernel_fwht_tg<4096, GGML_METAL_FWHT_TG_NT, half>;
 template [[host_name("kernel_fwht_f16_8192")]] kernel kernel_fwht_f16_t kernel_fwht_tg<8192, GGML_METAL_FWHT_TG_NT, half>;
+
+template [[host_name("kernel_fwht_swiglu_f32_64")]]   kernel kernel_fwht_f32_t kernel_fwht<64, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_128")]]  kernel kernel_fwht_f32_t kernel_fwht<128, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_256")]]  kernel kernel_fwht_f32_t kernel_fwht<256, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_512")]]  kernel kernel_fwht_f32_t kernel_fwht_tg<512, GGML_METAL_FWHT_TG_NT, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_1024")]] kernel kernel_fwht_f32_t kernel_fwht_tg<1024, GGML_METAL_FWHT_TG_NT, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_2048")]] kernel kernel_fwht_f32_t kernel_fwht_tg<2048, GGML_METAL_FWHT_TG_NT, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_4096")]] kernel kernel_fwht_f32_t kernel_fwht_tg<4096, GGML_METAL_FWHT_TG_NT, float, true>;
+template [[host_name("kernel_fwht_swiglu_f32_8192")]] kernel kernel_fwht_f32_t kernel_fwht_tg<8192, GGML_METAL_FWHT_TG_NT, float, true>;
 
 constant int FC_dsv4_hc_n_hc [[function_constant(FC_DSV4_HC + 0)]];
 
@@ -907,98 +939,106 @@ kernel void kernel_dsv4_hc_post_f32(
     }
 }
 
-constant bool FC_top_k_mask_has_score  [[function_constant(FC_TOP_K_MASK + 0)]];
-constant bool FC_top_k_mask_has_blocks [[function_constant(FC_TOP_K_MASK + 1)]];
-constant bool FC_top_k_mask_has_extra  [[function_constant(FC_TOP_K_MASK + 2)]];
-constant bool FC_top_k_mask_vec        [[function_constant(FC_TOP_K_MASK + 3)]];
+// ADD + RMS_NORM + MUL + sign MUL + FWHT (1024 blocks) on one row, one threadgroup. Same order of operations as the unfused kernels.
+// All reads of a and b come before the first barrier and dst_rot is written last, so outputs may alias dead inputs.
+template<int NBLK>
+kernel void kernel_add_rms_norm_fwht_1024(
+        constant ggml_metal_kargs_add_norm_fwht & args,
+        device const float4 * a,
+        device const float4 * b,
+        device const float4 * w,
+        device const float  * signs,
+        device       float4 * dst_sum,
+        device       float4 * dst_norm,
+        device       float  * dst_rot,
+        threadgroup  float  * shmem [[threadgroup(0)]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr int NT  = 1024;
+    constexpr int NW  = N_SIMDWIDTH;
+    constexpr int MX4 = 2; // float4s per thread: rows up to 8192
 
-// the fill runs before the scatter, both are fully parallel over the whole dst and over the picks of one row
-template <typename T, typename T4>
-kernel void kernel_top_k_mask_fill(
-        constant ggml_metal_kargs_top_k_mask & args,
-        device char * dst,
-        uint  tid[[thread_position_in_grid]],
-        uint ntot[[threads_per_grid]]) {
-    const T ninf = T(-INFINITY);
+    threadgroup float * shred = shmem;      // 32 partial sums
+    threadgroup float * shrow = shmem + 32; // the row, then the butterfly exchanges
 
-    if (FC_top_k_mask_vec) {
-        device T4 * dst_4 = (device T4 *) dst;
-        for (int64_t i = tid; i < args.n_elems/4; i += ntot) {
-            dst_4[i] = T4(ninf);
+    if (sgitg == 0) {
+        shred[tiisg] = 0.0f;
+    }
+
+    float4 x[MX4];
+    float sumf = 0.0f;
+    for (int k = 0; k < MX4; ++k) {
+        const int i4 = tid + k*NT;
+        if (i4 < args.n4) {
+            x[k] = a[i4] + b[i4];
+            sumf += dot(x[k], x[k]);
         }
-    } else {
-        device T * dst_t = (device T *) dst;
-        for (int64_t i = tid; i < args.n_elems; i += ntot) {
-            dst_t[i] = ninf;
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shred[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shred[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.n;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    for (int k = 0; k < MX4; ++k) {
+        const int i4 = tid + k*NT;
+        if (i4 < args.n4) {
+            const float4 y = (x[k]*scale)*w[i4];
+            dst_sum[i4]  = x[k];
+            dst_norm[i4] = y;
+            ((threadgroup float4 *) shrow)[i4] = y;
         }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    const float hscale = 1.0f / sqrt((float) NT);
+
+    // NBLK is a template parameter: with a runtime bound reg[] spills to memory
+    float reg[NBLK];
+    FOR_UNROLL (int j = 0; j < NBLK; ++j) {
+        reg[j] = shrow[j*NT + tid]*signs[j*NT + tid]*hscale;
+    }
+
+    for (int i = 1; i < NW; i *= 2) {
+        FOR_UNROLL (int j = 0; j < NBLK; ++j) {
+            const float val  = reg[j];
+            const float val2 = simd_shuffle_xor(val, i);
+            reg[j] = (tid & i) == 0 ? val2 + val : val2 - val;
+        }
+    }
+
+    for (int i = NW; i < NT; i *= 2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (int j = 0; j < NBLK; ++j) {
+            shrow[j*NT + tid] = reg[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (int j = 0; j < NBLK; ++j) {
+            const float val  = reg[j];
+            const float val2 = shrow[j*NT + (tid ^ i)];
+            reg[j] = (tid & i) == 0 ? val2 + val : val2 - val;
+        }
+    }
+
+    FOR_UNROLL (int j = 0; j < NBLK; ++j) {
+        dst_rot[j*NT + tid] = reg[j];
     }
 }
 
-typedef decltype(kernel_top_k_mask_fill<half,  half4>)  kernel_top_k_mask_fill_h_t;
-typedef decltype(kernel_top_k_mask_fill<float, float4>) kernel_top_k_mask_fill_f_t;
-
-template [[host_name("kernel_top_k_mask_fill_f16")]] kernel kernel_top_k_mask_fill_h_t kernel_top_k_mask_fill<half,  half4>;
-template [[host_name("kernel_top_k_mask_fill_f32")]] kernel kernel_top_k_mask_fill_f_t kernel_top_k_mask_fill<float, float4>;
-
-// one threadgroup per row: copy the mask cells of the live picks and of the extra cells over the fill
-template <typename T, typename T4>
-kernel void kernel_top_k_mask(
-        constant ggml_metal_kargs_top_k_mask & args,
-        device const  char * mask,
-        device const  char * top_k,
-        device const  char * score,
-        device const  char * blocks,
-        device const  char * extra,
-        device        char * dst,
-        uint3   tgpig[[threadgroup_position_in_grid]],
-        uint3   tpitg[[thread_position_in_threadgroup]],
-        uint3 ntg_max[[threads_per_threadgroup]]) {
-    const int i1 = tgpig.x;
-    const int i2 = tgpig.y;
-    const int i3 = tgpig.z;
-
-    const int   tiitg = tpitg.x;
-    const int     ntg = ntg_max.x;
-
-    device const char * mask_row  = mask  + (i1 % args.m1)*args.nbm1 + (i2 % args.m2)*args.nbm2 + (i3 % args.m3)*args.nbm3;
-    device       char * dst_row   = dst   + i1*args.nb1 + i2*args.nb2 + i3*args.nb3;
-    device const char * top_k_row = top_k + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
-
-    device const T * mask_row_t = (device const T *) mask_row;
-    device       T * dst_row_t  = (device       T *) dst_row;
-
-    for (int i = tiitg; i < args.n_top; i += ntg) {
-        const int32_t p = *(device const int32_t *) (top_k_row + i*args.nbk0);
-        if (p < 0 || p >= args.n_pick) {
-            continue;
-        }
-        if (FC_top_k_mask_has_score && !(*(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY)) {
-            continue;
-        }
-        if (FC_top_k_mask_has_blocks) {
-            FOR_UNROLL (int k = 0; k < args.n_blk; ++k) {
-                const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
-                if (c >= 0 && c < args.n_kv) {
-                    dst_row_t[c] = mask_row_t[c];
-                }
-            }
-        } else if (p < args.n_kv) {
-            dst_row_t[p] = mask_row_t[p];
-        }
-    }
-
-    if (FC_top_k_mask_has_extra) {
-        for (int i = tiitg; i < args.n_extra; i += ntg) {
-            const int32_t c = *(device const int32_t *) (extra + i*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
-            if (c >= 0 && c < args.n_kv) {
-                dst_row_t[c] = mask_row_t[c];
-            }
-        }
-    }
-}
-
-typedef decltype(kernel_top_k_mask<half,  half4>)  kernel_top_k_mask_h_t;
-typedef decltype(kernel_top_k_mask<float, float4>) kernel_top_k_mask_f_t;
-
-template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half,  half4>;
-template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float, float4>;
+typedef decltype(kernel_add_rms_norm_fwht_1024<5>) kernel_add_rms_norm_fwht_t;
+template [[host_name("kernel_add_rms_norm_fwht_1024_b4")]] kernel kernel_add_rms_norm_fwht_t kernel_add_rms_norm_fwht_1024<4>;
+template [[host_name("kernel_add_rms_norm_fwht_1024_b5")]] kernel kernel_add_rms_norm_fwht_t kernel_add_rms_norm_fwht_1024<5>;
+template [[host_name("kernel_add_rms_norm_fwht_1024_b6")]] kernel kernel_add_rms_norm_fwht_t kernel_add_rms_norm_fwht_1024<6>;
+template [[host_name("kernel_add_rms_norm_fwht_1024_b8")]] kernel kernel_add_rms_norm_fwht_t kernel_add_rms_norm_fwht_1024<8>;
