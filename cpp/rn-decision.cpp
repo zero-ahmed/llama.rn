@@ -47,9 +47,6 @@ const char * llama_rn_decision_type_name(common_decision_type type) {
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI: return "lfm2-d1-omni";
         case COMMON_DECISION_TYPE_GRANITE_SWITCH: return "granite-switch";
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:  return "h2o-lightning";
-        case COMMON_DECISION_TYPE_MINICPM_OCR_JEV: return "openbmb-minicpm-ocr-jev";
-        case COMMON_DECISION_TYPE_LFM3_D1:      return "lfm3-d1";
-        case COMMON_DECISION_TYPE_LFM3_D1_OMNI: return "lfm3-d1-omni";
         case COMMON_DECISION_TYPE_UNKNOWN: return "unknown";
         default:                           return "";
     }
@@ -163,39 +160,6 @@ bool llama_rn_decision_profile_for(common_decision_type type, llama_rn_decision_
             p.score_levels_min = 1;         // the maximum is the number of labels, set at init
             p.quoted_attrs    = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED;
             p.quoted_min_size = 1;
-            return true;
-        case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
-            // one score per class, the pooled embeddings output of the last token
-            p.readout          = LLAMA_RN_DECISION_READOUT_POOLED;
-            p.choice_sorted    = true; // the classes are fixed: "0" inconsistent, "1" consistent
-            p.image_input      = true;
-            p.single_question  = true;
-            p.forbids_instructions = true; // the task is part of the prompt
-            p.state_must_be_text   = true; // the OCR text
-            p.n_images_required    = 2;    // the original image, then the one rendered from the OCR text
-            return true;
-        case COMMON_DECISION_TYPE_LFM3_D1:
-        case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
-            // same as lfm2-d1, non-causal, the texts of the special tokens are broken in the input
-            p.readout         = LLAMA_RN_DECISION_READOUT_LABEL_LOGITS;
-            p.labels          = LLAMA_RN_DECISION_LABELS_PER_QUESTION;
-            p.labels_alpha2   = true; // codes are A..Z, then AA, AB..
-            p.noul_true_first = true;
-            p.image_input     = true;
-            p.null_state      = true;
-            p.video_input     = true; // a state part may be a video, seen frame by frame
-            p.break_special   = true;
-            p.score_median     = true;
-            p.confidence_max_prob = true;
-            p.no_prefix_cache  = true; // the short convs have no memory to separate the sequences
-            p.quoted_attrs    = LLAMA_TOKEN_ATTR_CONTROL;
-            p.quoted_min_size = 2;
-            if (type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
-                p.audio_input      = true;
-                p.spoken_questions = true; // a spoken question, its instructions are an input_audio part
-            } else {
-                p.forbids_spoken   = true;
-            }
             return true;
         default:
             return false;
@@ -370,7 +334,7 @@ void llama_rn_decision_context::init(const llama_model * model) {
         }
     }
 
-    if (model_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
+    if (false) {
         // the classes come from the GGUF classifier labels, the request API is binary: [inconsistent, consistent]
         const uint32_t n_classes = llama_model_n_cls_out(model);
         if (n_classes != 2 || llama_model_n_embd_out(model) != (int32_t) n_classes) {
@@ -549,7 +513,6 @@ bool llama_rn_decision_context::can_generate_text() const {
         case COMMON_DECISION_TYPE_CLEF:
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
         case COMMON_DECISION_TYPE_VLLM_DECISION2:
-        case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
             return false;
         default:
             break;
@@ -1883,7 +1846,7 @@ static void decision_load_bitmaps(
     try {
         for (const auto & image : images) {
             mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
-            opt.video_params.no_soundtrack = allow_video; // the d1 reference sees the frames of a video, not its soundtrack
+            (void) allow_video;
             mtmd_helper_bitmap_wrapper out{};
             if (string_starts_with(image, "data:")) {
                 const size_t comma = image.find(',');
