@@ -717,14 +717,17 @@ struct common_sampler * common_sampler_init_logits(const struct common_params_sa
     }
 
     return new common_sampler {
-        /* .params  = */ params,
-        /* .grmr    = */ nullptr,
-        /* .rbudget = */ nullptr,
-        /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .params         = */ params,
+        /* .grmr           = */ nullptr,
+        /* .rbudget        = */ nullptr,
+        /* .chain          = */ chain,
+        /* .prev           = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur            = */ {},
+        /* .cur_p          = */ {},
+        /* .fast_topk      = */ 0,
+        /* .fast_topk_mask = */ {},
+        /* .logits_masked  = */ {},
+        /* .rng            = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 }
 
