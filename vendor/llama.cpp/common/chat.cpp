@@ -383,16 +383,16 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                         common_chat_msg_content_part msg_part;
                         msg_part.type = type;
                         msg_part.text = part.at("text");
+                        for (const auto & [k, v] : part.items()) {
+                            if (k != "type" && k != "text") {
+                                msg_part.extra_fields[k] = v;
+                            }
+                        }
                         msg.content_parts.push_back(msg_part);
                     }
                 } else if (!content.is_null()) {
                     throw std::invalid_argument("Invalid 'content' type: expected string or array, got " +
                                                 content.dump() +
-                            for (const auto & [k, v] : part.items()) {
-                                if (k != "type" && k != "text") {
-                                    msg_part.extra_fields[k] = v;
-                                }
-                            }
                                                 " (ref: https://github.com/ggml-org/llama.cpp/issues/8367)");
                 }
             }
